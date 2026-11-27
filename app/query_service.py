@@ -167,11 +167,19 @@ def group_by_encounter(
     return output
 
 
-def search_documents(engine: Engine, request: SearchRequest) -> list[dict[str, Any]]:
-    settings = get_settings()
+def search_documents(
+    engine: Engine, request: SearchRequest, limit: int | None = None
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return (rows, truncated): at most `limit` document rows (default
+    MAX_SEARCH_ROWS), and whether more rows matched than were returned.
+
+    One extra row is requested so that "exactly at the limit" and "cut off"
+    can be told apart.
+    """
+    if limit is None:
+        limit = get_settings().max_search_rows
     filters: list[str] = []
-    # No user-facing result limit; cap at max_search_rows as a safety bound only.
-    params: dict[str, Any] = {"limit": settings.max_search_rows}
+    params: dict[str, Any] = {"limit": limit + 1}
 
     filter_map = [
         ("account_numbers", "am.account_number", normalize_values(request.account_numbers)),
@@ -200,11 +208,12 @@ def search_documents(engine: Engine, request: SearchRequest) -> list[dict[str, A
     with engine.connect() as connection:
         rows = [dict(row) for row in connection.execute(statement, params).mappings()]
 
+    truncated = len(rows) > limit
     output: list[dict[str, Any]] = []
-    for row in rows:
+    for row in rows[:limit]:
         row.pop("account_pk", None)
         row.pop("account_rank", None)
         row["id"] = row_id(row)
         row["available_file_count"] = count_available_files(row, request.selected_files)
         output.append(row)
-    return output
+    return output, truncated

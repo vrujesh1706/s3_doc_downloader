@@ -4,14 +4,13 @@ import logging
 import posixpath
 import re
 import tempfile
-import threading
 import uuid
 import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import boto3
 
@@ -21,10 +20,12 @@ from .query_service import selected_file_columns
 
 logger = logging.getLogger(__name__)
 
-# Number of S3 objects fetched concurrently while building the ZIP. The network
-# is the bottleneck, so fetching in parallel is much faster than one-at-a-time;
-# the ZIP itself is still written from a single thread (zipfile isn't thread-safe).
-DOWNLOAD_CONCURRENCY = 8
+# The number of S3 objects fetched in parallel is DOWNLOAD_CONCURRENCY in .env.
+# The network is the bottleneck, so fetching in parallel is much faster than
+# one-at-a-time; the ZIP itself is still written from a single thread (zipfile
+# isn't thread-safe).
+
+NOT_DOWNLOADED_NAME = "NOT_DOWNLOADED.txt"
 
 
 @dataclass(frozen=True)
@@ -207,61 +208,75 @@ def download_totals(
 CHUNK_SIZE = 1024 * 1024
 
 
-class DownloadLimitError(ValueError):
-    pass
-
-
-class DownloadBudget:
-    def __init__(self, limit: int):
-        self.limit = limit
-        self.used = 0
-        self.lock = threading.Lock()
-
-    def consume(self, size: int) -> None:
-        with self.lock:
-            if self.used + size > self.limit:
-                raise DownloadLimitError(
-                    "Download exceeds MAX_DOWNLOAD_BYTES. Select fewer files."
-                )
-            self.used += size
-
-
 def _fetch_object(
     s3: Any, bucket: str, item: DownloadItem, zip_name: str, original_name: str,
-    directory: str, budget: DownloadBudget,
-) -> tuple[DownloadItem, str, str, Path | None, str | None]:
+    directory: str, max_bytes: int,
+) -> tuple[DownloadItem, str, str, Path | None, int, str | None]:
     """Stream to disk in fixed-size chunks; never retain full objects in RAM."""
     path = Path(directory) / uuid.uuid4().hex
     body = None
+    size = 0
     try:
         body = s3.get_object(Bucket=bucket, Key=item.key)["Body"]
         with path.open("wb") as output:
             while chunk := body.read(CHUNK_SIZE):
-                budget.consume(len(chunk))
+                size += len(chunk)
+                if size > max_bytes:
+                    raise ValueError("File is larger than MAX_DOWNLOAD_BYTES.")
                 output.write(chunk)
-        return item, zip_name, original_name, path, None
-    except DownloadLimitError:
-        path.unlink(missing_ok=True)
-        raise
+        return item, zip_name, original_name, path, size, None
     except Exception as exc:  # per-file failures still produce a note in the ZIP
         path.unlink(missing_ok=True)
         logger.warning("S3 fetch failed (%s) s3://%s/%s: %s", item.column, bucket, item.key, exc)
-        return item, zip_name, original_name, None, str(exc)
+        return item, zip_name, original_name, None, 0, str(exc)
     finally:
         if body is not None:
             body.close()
 
 
-def zip_documents(
+class _Part:
+    """One ZIP being written, in its own temporary directory."""
+
+    def __init__(self) -> None:
+        self.directory = tempfile.TemporaryDirectory(prefix="s3-download-")
+        self.path = Path(self.directory.name) / "documents.zip"
+        self.archive = zipfile.ZipFile(self.path, mode="w", compression=zipfile.ZIP_DEFLATED)
+        self.bytes = 0
+        self.file_count = 0
+        self.skipped_count = 0
+
+    def finish(self) -> ZipResult:
+        self.archive.close()
+        return ZipResult(self.path, self.directory, self.file_count, self.skipped_count)
+
+    def discard(self) -> None:
+        self.archive.close()
+        self.directory.cleanup()
+
+
+def iter_zip_parts(
     rows: list[dict[str, Any]],
     selected_files: list[str],
     folder_structure: FolderStructure = "single_folder",
     environment: str = "production",
     progress_callback: Callable[[ZipProgress], None] | None = None,
-) -> ZipResult:
+    should_stop: Callable[[], bool] | None = None,
+) -> Iterator[tuple[ZipResult, bool]]:
+    """Yield (zip, is_last) until every planned file has been attempted.
+
+    Parts are split by size only: each ZIP holds at most MAX_DOWNLOAD_BYTES of
+    source data (before compression), and a file is never split across parts.
+    The next part is not built until the caller asks for it, and the caller
+    owns (and must clean up) every ZIP it receives.
+
+    When `should_stop` returns true, the files already being fetched are
+    finished, nothing further is fetched, and the current ZIP is closed as the
+    last one with NOT_DOWNLOADED.txt listing every file left out.
+    """
     settings = get_settings()
     env = settings.environment(environment)
     bucket = env.s3_bucket
+    concurrency = settings.download_concurrency
     file_columns = selected_file_columns(selected_files)
 
     items = collect_download_items(rows, file_columns, bucket, folder_structure)
@@ -277,22 +292,11 @@ def zip_documents(
         zip_name = unique_zip_name(f"{item.folder}/{original_name}", used_names)
         plan.append((item, zip_name, original_name))
 
-    to_fetch = plan[: settings.max_download_files]
-    capped = plan[settings.max_download_files :]
-
-    budget = DownloadBudget(settings.max_download_bytes)
     file_count = 0
     skipped_count = 0
     files_done = 0
     encounters_done = 0
     encounters_remaining: Counter[str] = Counter(item.encounter for item in items)
-
-    def mark_item_done(item: DownloadItem) -> None:
-        nonlocal files_done, encounters_done
-        files_done += 1
-        encounters_remaining[item.encounter] -= 1
-        if encounters_remaining[item.encounter] == 0:
-            encounters_done += 1
 
     def report() -> None:
         if progress_callback is not None:
@@ -307,50 +311,64 @@ def zip_documents(
                 )
             )
 
-    directory = tempfile.TemporaryDirectory(prefix="s3-download-")
-    zip_path = Path(directory.name) / "documents.zip"
+    staging = tempfile.TemporaryDirectory(prefix="s3-staging-")
+    part: _Part | None = None
     s3 = None
     try:
         s3 = boto3.client("s3")
         report()
-        with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-            with ThreadPoolExecutor(max_workers=DOWNLOAD_CONCURRENCY) as executor:
-                # At most one batch of objects is staged on disk at a time.
-                for offset in range(0, len(to_fetch), DOWNLOAD_CONCURRENCY):
-                    futures = [
-                        executor.submit(
-                            _fetch_object, s3, bucket, item, zip_name, original_name,
-                            directory.name, budget,
+        part = _Part()
+        stopped_at: int | None = None
+        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+            # At most one batch of objects is staged on disk at a time.
+            for offset in range(0, len(plan), concurrency):
+                if should_stop is not None and should_stop():
+                    stopped_at = offset
+                    break
+                futures = [
+                    executor.submit(
+                        _fetch_object, s3, bucket, item, zip_name, original_name,
+                        staging.name, settings.max_download_bytes,
+                    )
+                    for item, zip_name, original_name in plan[offset:offset + concurrency]
+                ]
+                for future in as_completed(futures):
+                    item, zip_name, original_name, path, size, error = future.result()
+                    if part.bytes and part.bytes + size > settings.max_download_bytes:
+                        result, part = part.finish(), None
+                        yield result, False
+                        part = _Part()
+                    if error is None and path is not None:
+                        part.archive.write(path, zip_name)
+                        path.unlink()
+                        part.bytes += size
+                        part.file_count += 1
+                        file_count += 1
+                    else:
+                        part.skipped_count += 1
+                        skipped_count += 1
+                        failed_name = unique_zip_name(
+                            f"{item.folder}/FAILED_{original_name}.txt", used_names
                         )
-                        for item, zip_name, original_name in to_fetch[offset:offset + DOWNLOAD_CONCURRENCY]
-                    ]
-                    for future in as_completed(futures):
-                        item, zip_name, original_name, path, error = future.result()
-                        if error is None and path is not None:
-                            archive.write(path, zip_name)
-                            path.unlink()
-                            file_count += 1
-                        else:
-                            skipped_count += 1
-                            failed_name = unique_zip_name(
-                                f"{item.folder}/FAILED_{original_name}.txt", used_names
-                            )
-                            archive.writestr(failed_name, f"{item.column}\n{item.key}\n{error}\n")
-                        mark_item_done(item)
-                        report()
+                        part.archive.writestr(failed_name, f"{item.column}\n{item.key}\n{error}\n")
+                    files_done += 1
+                    encounters_remaining[item.encounter] -= 1
+                    if encounters_remaining[item.encounter] == 0:
+                        encounters_done += 1
+                    report()
 
-            for item, _zip_name, _original_name in capped:
-                skipped_count += 1
-                mark_item_done(item)
-                report()
-
-        return ZipResult(
-            path=zip_path, directory=directory,
-            file_count=file_count, skipped_count=skipped_count,
-        )
-    except BaseException:
-        directory.cleanup()
-        raise
+        if stopped_at is not None:
+            remaining = plan[stopped_at:]
+            lines = [f"{len(remaining)} file(s) were not downloaded because the download was stopped.", ""]
+            lines += [f"{zip_name}\t{item.column}\t{item.key}" for item, zip_name, _ in remaining]
+            part.archive.writestr(
+                unique_zip_name(NOT_DOWNLOADED_NAME, used_names), "\n".join(lines) + "\n"
+            )
+        result, part = part.finish(), None
+        yield result, True
     finally:
+        if part is not None:
+            part.discard()
+        staging.cleanup()
         if s3 is not None:
             s3.close()

@@ -57,11 +57,9 @@ class SearchRequest(BaseModel):
     account_numbers: list[str] = Field(default_factory=list)
     encounter_ids: list[str] = Field(default_factory=list)
     selected_files: list[FileColumn] = Field(default_factory=list)
-
-
-class DownloadRequest(SearchRequest):
-    result_ids: list[str] = Field(default_factory=list)
-    folder_structure: FolderStructure = "single_folder"
+    # The previous search from the same browser tab, deleted from memory once
+    # this one is saved -- it can no longer be downloaded from that tab anyway.
+    replaces_search_id: str | None = None
 
 
 class MetadataSearchRequest(BaseModel):
@@ -74,8 +72,17 @@ class MetadataSearchRequest(BaseModel):
     environment: Environment = "production"
     filters: MetadataFilters = Field(default_factory=MetadataFilters)
     selected_files: list[FileColumn] = Field(default_factory=list)
+    replaces_search_id: str | None = None
 
 
-class MetadataDownloadRequest(MetadataSearchRequest):
+class DownloadRequest(BaseModel):
+    """Download rows of a saved search; the database is not queried again.
+
+    The environment is the one the search ran in. `result_ids` are row ids from
+    that search; an empty list downloads every row.
+    """
+
+    search_id: str = Field(min_length=1)
     result_ids: list[str] = Field(default_factory=list)
+    selected_files: list[FileColumn] = Field(default_factory=list)
     folder_structure: FolderStructure = "single_folder"

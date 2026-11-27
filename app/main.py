@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager
 import threading
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import uvicorn
 
@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .config import get_settings
 from .database import get_client_engine, get_common_engine, list_client_codes
-from .download_service import ZipProgress, ZipResult, download_totals, zip_documents
+from .download_service import ZipProgress, ZipResult, download_totals, iter_zip_parts
 from .metadata_service import (
     distinct_client_codes,
     facility_options,
@@ -27,13 +27,9 @@ from .metadata_service import (
     search_overall_data,
     webdb_client_code,
 )
-from .models import (
-    DownloadRequest,
-    MetadataDownloadRequest,
-    MetadataSearchRequest,
-    SearchRequest,
-)
-from .query_service import FILE_COLUMNS, group_by_encounter, normalize_values, row_id, search_documents
+from .models import DownloadRequest, MetadataSearchRequest, SearchRequest
+from .query_service import FILE_COLUMNS, group_by_encounter, normalize_values, search_documents
+from .search_cache import drop_search, get_search, store_search
 
 logger = logging.getLogger(__name__)
 
@@ -46,12 +42,16 @@ class DownloadJob:
     files_done: int = 0
     file_count: int = 0
     skipped_count: int = 0
-    status: str = "running"  # running | done | error
+    status: str = "running"  # running | part_ready | done | stopped | error
     error: str | None = None
     archive: ZipResult | None = None
     expires_at: float | None = None
     active_transfers: int = 0
     delivered: bool = False
+    part: int = 0  # number of the ZIP currently (or last) offered
+    stop_requested: bool = False
+    # Wakes the job thread once a part has been delivered or the job is dropped.
+    released: threading.Event = field(default_factory=threading.Event)
 
 
 _jobs: dict[str, DownloadJob] = {}
@@ -65,6 +65,7 @@ def _cleanup_expired_jobs() -> None:
                 if job.archive is not None:
                     job.archive.cleanup()
                 _jobs.pop(job_id, None)
+                job.released.set()
 
 
 @asynccontextmanager
@@ -87,6 +88,7 @@ async def lifespan(_app: FastAPI):
             for job in _jobs.values():
                 if job.archive is not None:
                     job.archive.cleanup()
+                job.released.set()
             _jobs.clear()
 
 
@@ -111,7 +113,7 @@ def _common_db_error(context: str) -> HTTPException:
 
 @app.exception_handler(SQLAlchemyError)
 def sqlalchemy_exception_handler(_, exc: SQLAlchemyError) -> JSONResponse:
-    logger.exception("Database error")
+    logger.exception("Database error", exc_info=exc)
     return JSONResponse(
         status_code=500,
         content={"detail": f"Database error: {exc}"},
@@ -217,14 +219,38 @@ def _engine_for(environment: str, client: str):
     return get_client_engine(environment, client)
 
 
+SEARCH_EXPIRED = "Your search expired. Please search again."
+
+
+def _search_response(
+    request: SearchRequest | MetadataSearchRequest, rows: list[dict], truncated: bool
+) -> dict[str, object]:
+    """Save the rows for Download and build the results-table response."""
+    if rows:
+        search_id = store_search(request.environment, rows, replaces=request.replaces_search_id)
+    else:
+        drop_search(request.replaces_search_id)
+        search_id = None
+    encounters = group_by_encounter(rows, request.selected_files)
+    return {
+        "search_id": search_id,
+        "count": len(encounters),
+        "document_count": len(rows),
+        "rows": encounters,
+        # More document rows matched than MAX_SEARCH_ROWS; the rest are not
+        # shown or downloadable, and the last encounter may be incomplete.
+        "truncated": truncated,
+        "limit": get_settings().max_search_rows,
+    }
+
+
 @app.post("/api/search")
 def search(request: SearchRequest) -> dict[str, object]:
     _require_file_types(request.selected_files)
     _require_one_direct_filter(request)
 
-    rows = search_documents(_engine_for(request.environment, request.client), request)
-    encounters = group_by_encounter(rows, request.selected_files)
-    return {"count": len(encounters), "document_count": len(rows), "rows": encounters}
+    rows, truncated = search_documents(_engine_for(request.environment, request.client), request)
+    return _search_response(request, rows, truncated)
 
 
 def _resolve_via_common_db(request: MetadataSearchRequest) -> tuple[list[dict], dict[str, object]]:
@@ -252,7 +278,9 @@ def _resolve_via_common_db(request: MetadataSearchRequest) -> tuple[list[dict], 
     by_client = group_encounters_by_client(metadata_rows)
     known_clients = set(list_client_codes(request.environment))
 
+    # MAX_SEARCH_ROWS is a total across all clients, not a per-client limit.
     rows: list[dict] = []
+    rows_truncated = False
     for client_code, encounter_ids in by_client.items():
         if client_code not in known_clients:
             continue
@@ -262,7 +290,13 @@ def _resolve_via_common_db(request: MetadataSearchRequest) -> tuple[list[dict], 
             encounter_ids=encounter_ids,
             selected_files=request.selected_files,
         )
-        rows.extend(search_documents(get_client_engine(request.environment, client_code), client_request))
+        remaining = get_settings().max_search_rows - len(rows)
+        client_rows, rows_truncated = search_documents(
+            get_client_engine(request.environment, client_code), client_request, limit=remaining
+        )
+        rows.extend(client_rows)
+        if rows_truncated:
+            break
 
     # Reported against the commonDb codes the user actually searched, not the
     # webdb databases they were routed to.
@@ -279,7 +313,8 @@ def _resolve_via_common_db(request: MetadataSearchRequest) -> tuple[list[dict], 
         "webdb_clients_queried": sorted(code for code in by_client if code in known_clients),
         # Hitting the cap means these are an arbitrary subset of the matches,
         # not the newest ones -- the filters need narrowing.
-        "truncated": len(metadata_rows) >= get_settings().max_search_rows,
+        "metadata_truncated": len(metadata_rows) >= get_settings().max_search_rows,
+        "rows_truncated": rows_truncated,
     }
 
     # An empty result is nearly always "the data does not reach that far
@@ -300,29 +335,16 @@ def _resolve_via_common_db(request: MetadataSearchRequest) -> tuple[list[dict], 
 @app.post("/api/metadata/search")
 def metadata_search(request: MetadataSearchRequest) -> dict[str, object]:
     rows, summary = _resolve_via_common_db(request)
-    encounters = group_by_encounter(rows, request.selected_files)
-    return {"count": len(encounters), "document_count": len(rows), "rows": encounters, **summary}
-
-
-def _rows_to_download(request: DownloadRequest) -> list[dict]:
-    _require_file_types(request.selected_files)
-    _require_one_direct_filter(request)
-
-    rows = search_documents(_engine_for(request.environment, request.client), request)
-    if request.result_ids:
-        wanted = set(request.result_ids)
-        rows = [row for row in rows if row_id(row) in wanted or row.get("id") in wanted]
-
-    if not rows:
-        raise HTTPException(status_code=404, detail="No matching rows found to download.")
-    return rows
+    response = _search_response(request, rows, summary.pop("rows_truncated"))
+    return {**response, **summary}
 
 
 def _run_download_job(
     job_id: str,
     job: DownloadJob,
-    request: DownloadRequest | MetadataDownloadRequest,
+    request: DownloadRequest,
     rows: list[dict],
+    environment: str,
 ) -> None:
     def on_progress(progress: ZipProgress) -> None:
         with _jobs_lock:
@@ -333,43 +355,61 @@ def _run_download_job(
             job.file_count = progress.file_count
             job.skipped_count = progress.skipped_count
 
+    parts = iter_zip_parts(
+        rows,
+        request.selected_files,
+        request.folder_structure,
+        environment,
+        progress_callback=on_progress,
+        should_stop=lambda: job.stop_requested,
+    )
     try:
-        result = zip_documents(
-            rows,
-            request.selected_files,
-            request.folder_structure,
-            request.environment,
-            progress_callback=on_progress,
-        )
-        with _jobs_lock:
-            # A shutdown may have cleared the job while S3 was still running.
-            if _jobs.get(job_id) is not job:
-                result.cleanup()
-                return
-            job.file_count = result.file_count
-            job.skipped_count = result.skipped_count
-            if result.file_count == 0:
-                result.cleanup()
-                job.status = "error"
-                job.error = "No selected S3 files were available for the matching rows."
-            else:
+        for result, is_last in parts:
+            with _jobs_lock:
+                # A shutdown may have cleared the job while S3 was still running.
+                if _jobs.get(job_id) is not job:
+                    result.cleanup()
+                    return
+                if is_last and job.file_count == 0 and result.file_count == 0:
+                    # Nothing to deliver. A stopped job is released at the next
+                    # progress poll, like an error.
+                    result.cleanup()
+                    if job.stop_requested:
+                        job.status = "stopped"
+                    else:
+                        job.status = "error"
+                        job.error = "No selected S3 files were available for the matching rows."
+                    job.expires_at = time.monotonic() + get_settings().download_job_ttl_seconds
+                    return
                 job.archive = result
-                job.status = "done"
+                job.part += 1
+                job.delivered = False
+                job.released.clear()
+                job.status = "done" if is_last else "part_ready"
+                job.expires_at = time.monotonic() + get_settings().download_job_ttl_seconds
+            if is_last:
+                return
+            # Build the next part only after this one has been collected, so a
+            # job never keeps more than one finished ZIP on disk.
+            job.released.wait()
+            with _jobs_lock:
+                if _jobs.get(job_id) is not job:
+                    return
     except Exception as exc:  # noqa: BLE001 - surface any failure to the client
         logger.exception("Download job %s failed", job_id)
         with _jobs_lock:
             job.status = "error"
             job.error = str(exc)
-    finally:
-        with _jobs_lock:
             job.expires_at = time.monotonic() + get_settings().download_job_ttl_seconds
+    finally:
+        parts.close()
 
 
 def _start_download_job(
-    request: DownloadRequest | MetadataDownloadRequest, rows: list[dict]
+    request: DownloadRequest, rows: list[dict], environment: str
 ) -> dict[str, object]:
     encounters_total, files_total = download_totals(
-        rows, request.selected_files, request.folder_structure, request.environment
+        rows, request.selected_files, request.folder_structure, environment
     )
 
     job_id = uuid.uuid4().hex
@@ -384,7 +424,7 @@ def _start_download_job(
         _jobs[job_id] = job
 
     thread = threading.Thread(
-        target=_run_download_job, args=(job_id, job, request, rows), daemon=True
+        target=_run_download_job, args=(job_id, job, request, rows, environment), daemon=True
     )
     try:
         thread.start()
@@ -397,18 +437,32 @@ def _start_download_job(
 
 @app.post("/api/download/start")
 def download_start(request: DownloadRequest) -> dict[str, object]:
-    return _start_download_job(request, _rows_to_download(request))
-
-
-@app.post("/api/metadata/download/start")
-def metadata_download_start(request: MetadataDownloadRequest) -> dict[str, object]:
-    rows, _summary = _resolve_via_common_db(request)
+    """Start a download from a saved search (either tab), with no database query."""
+    _require_file_types(request.selected_files)
+    saved = get_search(request.search_id)
+    if saved is None:
+        raise HTTPException(status_code=410, detail=SEARCH_EXPIRED)
+    rows = saved.rows
     if request.result_ids:
         wanted = set(request.result_ids)
-        rows = [row for row in rows if row_id(row) in wanted or row.get("id") in wanted]
+        rows = [row for row in rows if row.get("id") in wanted]
     if not rows:
         raise HTTPException(status_code=404, detail="No matching rows found to download.")
-    return _start_download_job(request, rows)
+    # The job keeps its own reference to `rows`, so the saved search expiring
+    # or being pushed out does not affect a download that has started.
+    return _start_download_job(request, rows, saved.environment)
+
+
+@app.post("/api/download/stop/{job_id}")
+def download_stop(job_id: str) -> dict[str, object]:
+    """Finish the files being fetched, then send what is ready as the last ZIP."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired download job.")
+        if job.status in ("running", "part_ready"):
+            job.stop_requested = True
+        return {"status": job.status, "stop_requested": job.stop_requested}
 
 
 @app.get("/api/download/progress/{job_id}")
@@ -419,16 +473,18 @@ def download_progress(job_id: str) -> dict[str, object]:
             raise HTTPException(status_code=404, detail="Unknown or expired download job.")
         payload = {
             "status": job.status,
+            "part": job.part,
             "encounters_done": job.encounters_done,
             "encounters_total": job.encounters_total,
             "files_done": job.files_done,
             "files_total": job.files_total,
             "file_count": job.file_count,
             "skipped_count": job.skipped_count,
+            "stop_requested": job.stop_requested,
             "error": job.error,
         }
-        # Errored jobs will not be fetched; drop them so the store stays small.
-        if job.status == "error":
+        # Errored or empty stopped jobs have nothing to fetch; free their slot.
+        if job.status in ("error", "stopped"):
             _jobs.pop(job_id, None)
     return payload
 
@@ -437,13 +493,15 @@ class DownloadFileResponse(FileResponse):
     """Release the file after sending, including when the connection fails."""
 
     def __init__(self, job_id: str, job: DownloadJob):
+        single = job.status == "done" and job.part <= 1
+        suffix = "" if single else f"_part{job.part}"
         super().__init__(
             path=job.archive.path,
             media_type="application/zip",
-            filename="s3_document_downloads.zip",
+            filename=f"s3_document_downloads{suffix}.zip",
             headers={
-                "X-Downloaded-Files": str(job.file_count),
-                "X-Skipped-Files": str(job.skipped_count),
+                "X-Downloaded-Files": str(job.archive.file_count),
+                "X-Skipped-Files": str(job.archive.skipped_count),
             },
         )
         self.job_id = job_id
@@ -467,9 +525,16 @@ class DownloadFileResponse(FileResponse):
             with _jobs_lock:
                 self.job.active_transfers -= 1
                 self.job.delivered |= delivered
-                if self.job.delivered and not self.job.active_transfers:
+                if self.job.delivered and not self.job.active_transfers and self.job.archive:
                     self.job.archive.cleanup()
-                    _jobs.pop(self.job_id, None)
+                    if self.job.status == "done":
+                        _jobs.pop(self.job_id, None)
+                    else:
+                        # More parts to come: keep the job and resume building.
+                        self.job.archive = None
+                        self.job.status = "running"
+                        self.job.expires_at = None
+                        self.job.released.set()
 
 
 @app.get("/api/download/file/{job_id}")
@@ -479,7 +544,7 @@ def download_file(job_id: str) -> FileResponse:
         job = _jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Unknown or expired download job.")
-        if job.status != "done" or job.archive is None:
+        if job.status not in ("done", "part_ready") or job.archive is None:
             raise HTTPException(status_code=409, detail="Download is not ready yet.")
         response = DownloadFileResponse(job_id, job)
         job.active_transfers += 1
