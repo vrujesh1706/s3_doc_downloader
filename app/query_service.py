@@ -35,11 +35,11 @@ SELECT
     dpd.document_type AS worktype,
     dpd.nlp_pcs_xml_result_s3_path,
     dpd.nlp_cdp_xml_result_s3_path,
-    epm.eandmcs_request_s3_path,
-    epm.eandmcs_result_s3_path,
-    epm.cptcs_request_s3_path,
-    epm.cptcs_result_s3_path,
-    epm.cmcs_result_s3_path,
+    ecsd.eandmcs_request_s3_path,
+    ecsd.eandmcs_result_s3_path,
+    ecsd.cptcs_request_s3_path,
+    ecsd.cptcs_result_s3_path,
+    ecsd.cmcs_result_s3_path,
     dm.path AS filePath,
     dm.orignal_path,
     ROW_NUMBER() OVER (
@@ -51,10 +51,12 @@ INNER JOIN encounter_mst em
     ON em.account_id = am.id
 INNER JOIN document_mst dm
     ON am.id = dm.account_id
-INNER JOIN encounter_processing_detail epd
-    ON epd.document_id = dm.id
+INNER JOIN encounter_document_code_suggestion_map edcsm
+    ON edcsm.document_id = dm.id
+INNER JOIN encounter_code_suggestion_detail ecsd
+    ON ecsd.id = edcsm.encounter_code_suggestion_detail_id
 INNER JOIN encounter_processing_mst epm
-    ON epm.id = epd.encounter_processing_id
+    ON epm.id = ecsd.encounter_processing_id
 INNER JOIN document_processing_detail dpd
     ON dpd.document_id = dm.id
 WHERE
