@@ -8,6 +8,7 @@ const spinnerEl = document.querySelector("#spinner");
 const resultCountEl = document.querySelector("#resultCount");
 const searchBtn = document.querySelector("#searchBtn");
 const downloadBtn = document.querySelector("#downloadBtn");
+const stopBtn = document.querySelector("#stopBtn");
 const selectAllBtn = document.querySelector("#selectAllBtn");
 const clearFilesBtn = document.querySelector("#clearFilesBtn");
 const toggleRows = document.querySelector("#toggleRows");
@@ -50,6 +51,9 @@ let metadataLoaded = false;
 let metadataLoading = false;
 
 let lastRows = [];
+// The server keeps each search's rows in memory under this id, so Download
+// does not query the database again. A new search replaces this tab's old one.
+let searchId = null;
 let currentPage = 1;
 let pageSize = Number(pageSizeEl.value) || 25;
 // Selection is tracked here (not in the DOM) so it survives paging: only the
@@ -58,6 +62,22 @@ const selectedIds = new Set();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// "1:05" or "1:02:05".
+function formatDuration(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const sec = String(total % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+// Time left, from the average speed so far. Shown only once there is enough
+// progress for the estimate to mean anything.
+function estimateLeft(elapsedMs, done, total) {
+  if (done <= 0 || done >= total || elapsedMs < 3000) return "";
+  return ` · about ${formatDuration((elapsedMs / done) * (total - done))} left`;
 }
 
 function setBusy(isBusy) {
@@ -114,6 +134,7 @@ function payload() {
     account_numbers: splitValues(accountNumbersEl.value),
     encounter_ids: splitValues(encounterIdsEl.value),
     selected_files: selectedFiles(),
+    replaces_search_id: searchId,
   };
 }
 
@@ -195,6 +216,7 @@ function metadataPayload() {
     environment: environmentEl.value,
     filters: metadataFilters(),
     selected_files: selectedFiles(),
+    replaces_search_id: searchId,
   };
 }
 
@@ -709,6 +731,7 @@ async function search() {
       throw new Error(data.detail || "Search failed.");
     }
 
+    searchId = data.search_id;
     renderRows(data.rows);
     const encounters = data.count ?? data.rows.length;
     const docs = data.document_count ?? encounters;
@@ -727,7 +750,7 @@ async function search() {
         message += ` Skipped client(s) with no database here: ${data.clients_skipped.join(", ")}.`;
         warn = true;
       }
-      if (data.truncated) {
+      if (data.metadata_truncated) {
         // Worth being blunt: the cap is applied with no ORDER BY, so the cut is
         // wherever the scan happened to stop. A no-client search can come back
         // covering only a handful of clients and look complete.
@@ -746,6 +769,12 @@ async function search() {
         warn = true;
       }
     }
+    if (data.truncated) {
+      message +=
+        ` Showing the first ${data.limit} documents — narrow your search to see the rest. ` +
+        "The last encounter shown may be missing some of its documents.";
+      warn = true;
+    }
     setStatus(message, warn);
   } catch (error) {
     renderRows([]);
@@ -756,17 +785,64 @@ async function search() {
   }
 }
 
+async function saveZip(jobId, suffix) {
+  const fileRes = await fetch(`/api/download/file/${jobId}`);
+  if (!fileRes.ok) {
+    const data = await readResponse(fileRes);
+    throw new Error(data.detail || "Download failed.");
+  }
+
+  const blob = await fileRes.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `s3_document_downloads${suffix}.zip`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+// Set while a download runs, so the Stop button knows which job to stop.
+let activeJobId = null;
+
+async function stopDownload() {
+  if (!activeJobId) return;
+  stopBtn.disabled = true;
+  stopBtn.textContent = "Stopping…";
+  try {
+    const response = await fetch(`/api/download/stop/${activeJobId}`, { method: "POST" });
+    if (!response.ok) {
+      const data = await readResponse(response);
+      throw new Error(data.detail || "Could not stop the download.");
+    }
+    setStatus("Stopping — finishing the files in progress, then saving what is ready…");
+  } catch (error) {
+    stopBtn.disabled = false;
+    stopBtn.textContent = "Stop";
+    setStatus(error.message, true);
+  }
+}
+
+function showStopButton(visible) {
+  stopBtn.hidden = !visible;
+  stopBtn.disabled = false;
+  stopBtn.textContent = "Stop";
+}
+
 async function downloadZip() {
-  const isCommon = searchMode === "common";
   if (!requireFileTypes()) return;
-  if (!isCommon && !clientEl.value) {
-    setStatus("Select a client first.", true);
+  if (!searchId) {
+    setStatus("Search first.", true);
     return;
   }
 
-  const body = isCommon ? metadataPayload() : payload();
-  body.result_ids = selectedRowIds();
-  body.folder_structure = document.querySelector("#folder_structure").value;
+  const body = {
+    search_id: searchId,
+    result_ids: selectedRowIds(),
+    selected_files: selectedFiles(),
+    folder_structure: document.querySelector("#folder_structure").value,
+  };
 
   if (!body.result_ids.length) {
     setStatus("Select at least one result row.", true);
@@ -777,9 +853,12 @@ async function downloadZip() {
   setBusy(true);
   showProgress(0, "Preparing…");
   downloadBtn.disabled = true;
+  let savedParts = 0;
+  const startedAt = Date.now();
+  const elapsed = () => formatDuration(Date.now() - startedAt);
 
   try {
-    const startRes = await fetch(isCommon ? "/api/metadata/download/start" : "/api/download/start", {
+    const startRes = await fetch("/api/download/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -790,9 +869,13 @@ async function downloadZip() {
     }
 
     const jobId = start.job_id;
+    activeJobId = jobId;
+    showStopButton(true);
     let encountersTotal = start.encounters_total || 0;
     showProgress(0, `0 / ${encountersTotal} encounters`);
 
+    // Large downloads arrive as several ZIPs. Each one is saved as soon as it
+    // is ready, and the server then starts on the next.
     let job;
     while (true) {
       const progRes = await fetch(`/api/download/progress/${jobId}`);
@@ -800,39 +883,47 @@ async function downloadZip() {
       if (!progRes.ok) {
         throw new Error(job.detail || "Lost track of the download.");
       }
+      if (job.status === "error") throw new Error(job.error || "Download failed.");
+      if (job.status === "stopped") break;
       encountersTotal = job.encounters_total || encountersTotal;
       const fraction = job.files_total > 0 ? job.files_done / job.files_total : 0;
       const label = `${job.encounters_done} / ${encountersTotal} encounters`;
-      showProgress(fraction, label);
-      setStatus(`Downloading ${label}…`);
-      if (job.status === "done") break;
-      if (job.status === "error") throw new Error(job.error || "Download failed.");
+      const timing = ` · ${elapsed()} elapsed` +
+        estimateLeft(Date.now() - startedAt, job.files_done, job.files_total);
+      showProgress(fraction, label + timing);
+      setStatus(job.stop_requested ? `Stopping at ${label}…` : `Downloading ${label}…`);
+
+      const ready = job.status === "done" || job.status === "part_ready";
+      if (ready && job.part > savedParts) {
+        const multiPart = job.status === "part_ready" || job.part > 1;
+        setStatus(multiPart ? `Saving ZIP part ${job.part}…` : "Finalizing ZIP…");
+        await saveZip(jobId, multiPart ? `_part${job.part}` : "");
+        savedParts = job.part;
+        if (job.status === "done") break;
+      }
       await sleep(250);
     }
 
-    setStatus("Finalizing ZIP…");
-    const fileRes = await fetch(`/api/download/file/${jobId}`);
-    if (!fileRes.ok) {
-      const data = await readResponse(fileRes);
-      throw new Error(data.detail || "Download failed.");
+    const zips = savedParts > 1 ? ` in ${savedParts} ZIP parts` : "";
+    if (job.status === "stopped") {
+      setStatus(`Stopped after ${elapsed()} — no files had been downloaded yet.`);
+    } else if (job.stop_requested) {
+      const left = Math.max(0, job.files_total - job.files_done);
+      setStatus(
+        `Stopped after ${elapsed()} — ${job.file_count} file(s) downloaded${zips}, ${job.skipped_count} failed, ` +
+          `${left} not downloaded (listed in NOT_DOWNLOADED.txt in the last ZIP).`
+      );
+    } else {
+      setStatus(
+        `Done in ${elapsed()} — ${job.encounters_total} encounter(s), ${job.file_count} file(s) downloaded${zips}, ${job.skipped_count} skipped.`
+      );
     }
-
-    const blob = await fileRes.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "s3_document_downloads.zip";
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-
-    setStatus(
-      `Done — ${job.encounters_total} encounter(s), ${job.file_count} file(s) downloaded, ${job.skipped_count} skipped.`
-    );
   } catch (error) {
-    setStatus(error.message, true);
+    const partial = savedParts ? ` Incomplete: only ${savedParts} ZIP part(s) were saved.` : "";
+    setStatus(`${error.message}${partial} (after ${elapsed()})`, true);
   } finally {
+    activeJobId = null;
+    showStopButton(false);
     setBusy(false);
     hideProgress();
     updateToggleState();
@@ -934,6 +1025,7 @@ modeTabsEl.addEventListener("click", (event) => {
 
 searchBtn.addEventListener("click", search);
 downloadBtn.addEventListener("click", downloadZip);
+stopBtn.addEventListener("click", stopDownload);
 environmentEl.addEventListener("change", () => {
   loadClients().catch((error) => setStatus(error.message, true));
 });

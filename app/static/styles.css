@@ -702,7 +702,8 @@ input[type="checkbox"] {
   animation: spin 0.7s linear infinite;
 }
 
-.spinner[hidden] {
+.spinner[hidden],
+.btn[hidden] {
   display: none;
 }
 

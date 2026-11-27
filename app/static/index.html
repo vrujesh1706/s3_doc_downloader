@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>S3 Document Downloader</title>
-    <link rel="stylesheet" href="/static/styles.css?v=32" />
+    <link rel="stylesheet" href="/static/styles.css?v=33" />
     <script>
       (function () {
         var saved = localStorage.getItem("theme");
@@ -33,6 +33,7 @@
           <button id="downloadBtn" class="btn btn-success" type="button" disabled>
             Download ZIP <span id="downloadCount" class="btn-count"></span>
           </button>
+          <button id="stopBtn" class="btn" type="button" hidden title="Stop and save the files downloaded so far">Stop</button>
         </div>
       </header>
 
@@ -174,6 +175,6 @@
         </div>
       </section>
     </main>
-    <script src="/static/app.js?v=32"></script>
+    <script src="/static/app.js?v=35"></script>
   </body>
 </html>
