@@ -14,7 +14,8 @@ Python 3.10+; FastAPI/Uvicorn; SQLAlchemy/PyMySQL; boto3; plain HTML, CSS, and J
 | `app/models.py` | Request models, file types, environments, and date presets. |
 | `app/query_service.py` | Client SQL, file labels, result IDs, and document grouping. |
 | `app/metadata_service.py` | Metadata filters, date windows, dropdowns, and client aliases. |
-| `app/download_service.py` | S3 paths, filenames, deduplication, limits, and ZIP creation. |
+| `app/search_cache.py` | Saved search results in memory, so Download needs no second query. |
+| `app/download_service.py` | S3 paths, filenames, deduplication, size-based ZIP parts, and Stop. |
 | `app/static/index.html` | Page layout and controls. |
 | `app/static/app.js` | Search, selection, pagination, progress, and theme behavior. |
 | `app/static/styles.css` | Theme tokens, components, and responsive layout. |
@@ -23,11 +24,17 @@ Python 3.10+; FastAPI/Uvicorn; SQLAlchemy/PyMySQL; boto3; plain HTML, CSS, and J
 
 ## 2. Data flow
 
-**Direct:** browser → selected environment's `CAPC_APIGATEWAY_<client>` database → document paths → selected environment's S3 bucket → ZIP.
+**Direct:** browser → selected environment's `CAPC_APIGATEWAY_<client>` database → document paths, saved in memory → selected environment's S3 bucket → ZIP.
 
 **Metadata:** browser → shared `overall_data` table → encounter IDs grouped by client → direct query in each client database → S3 → ZIP. Metadata contains no S3 paths. Production/Staging changes the client database and bucket; commonDb is shared.
 
-Client discovery uses `SHOW DATABASES`, excluding `SYSTEM` and `TEST`. The client query joins account, encounter, document, and processing tables; requires active accounts/encounters; and selects the latest processing records. It orders document rows by account rank, then service date, before applying the row limit.
+Client discovery uses `SHOW DATABASES`, excluding `SYSTEM` and `TEST`. The client query joins account, encounter, document, and processing tables; requires active accounts/encounters; and selects the latest processing records. It orders document rows by account rank, then service date, before applying the row limit. It fetches one row more than the limit, so a cut-off result is reported as `truncated`.
+
+### Saved searches
+
+Each search with results is saved in RAM (`app/search_cache.py`) under a random `search_id`, with its environment and document rows. Download sends that ID and reads the saved rows, so the database is queried only once. An entry is removed when it is `SEARCH_CACHE_TTL_SECONDS` old (counted from the search, not extended by use), or when `MAX_STORED_SEARCHES` is reached and it is the oldest. A search that sends `replaces_search_id` deletes that tab's previous result. A download job holds its own reference to the rows, so a running download is not affected when its saved search is removed. A missing or expired ID returns 410, "Your search expired. Please search again." Saved searches are lost on restart.
+
+At 150-character S3 paths, a full 10,000-row result is roughly 25 MB, so 10 saved searches are about 250 MB. This was estimated from fake rows, not measured on real data.
 
 Direct requests require exactly one nonempty account/encounter list. Values are trimmed and deduplicated. Database values use bound parameters. Results group by an ID derived from account number, encounter ID, client ID, facility ID, and service date; this is not a global encounter-ID key.
 
@@ -36,7 +43,7 @@ Direct requests require exactly one nonempty account/encounter list. Values are 
 - `MONTH_WINDOW = 3` limits the indexed `month` field to the current month and previous two months. Direct lookup has no explicit date-window filter.
 - Date filters use `last_coding_date`. Custom dates must be a pair; the upper SQL bound is midnight after the final day. Presets use the server's local date.
 - Different filter fields use AND; multiple values within a list use IN. Document types match either `enc_doc_code` or `enc_doc_type`.
-- Metadata results have no `ORDER BY`. `truncated` is true when the metadata row count reaches the cap; it does not detect truncation in subsequent client queries.
+- Metadata results have no `ORDER BY`. `metadata_truncated` is true when the metadata row count reaches the cap. `MAX_SEARCH_ROWS` is also a total across the client queries: each client gets the remaining budget, and querying stops once it is used up (`truncated`).
 - Client dropdown values come from recent `overall_data` rows. Facilities come from the client's lowercase rollup table, filtered on `coding_date`; missing rollup tables fall back to `client_facility_info`.
 - Rollup table names must exist in the `SHOW TABLES` cache before interpolation. Dropdown/table caches last for the process lifetime; restart to refresh them.
 - commonDb is contacted lazily. Connection failures return 503, so direct lookup can still work. Empty metadata searches may report the latest coding date for the non-date filters.
@@ -60,13 +67,15 @@ S3 uses boto3's credential chain. For an AWS profile or role, remove placeholder
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `MAX_SEARCH_ROWS` | `5000` | Cap on the metadata query and each client query, before result grouping. |
-| `MAX_DOWNLOAD_FILES` | `2500` | Maximum planned files attempted; remaining files count as skipped. |
-| `MAX_DOWNLOAD_BYTES` | `1073741824` | Aggregate S3 data budget per job (1 GiB); exceeding it fails the job. |
-| `MAX_DOWNLOAD_JOBS` | `2` | Outstanding jobs, including completed ZIPs awaiting retrieval. |
-| `DOWNLOAD_JOB_TTL_SECONDS` | `3600` | Completed/failed job retention; expiry sweeps run every minute. |
+| `MAX_SEARCH_ROWS` | `10000` | Document rows per search, in total across clients; also caps the metadata query. |
+| `MAX_STORED_SEARCHES` | `10` | Search results kept in RAM for Download; the oldest is removed when full. |
+| `SEARCH_CACHE_TTL_SECONDS` | `600` | How long after a search it can still be downloaded. |
+| `MAX_DOWNLOAD_BYTES` | `1073741824` | Source data per ZIP (1 GiB), before compression. Further files go into the next part. A single larger file is skipped. There is no file-count limit. |
+| `MAX_DOWNLOAD_JOBS` | `5` | Outstanding jobs, including completed ZIPs awaiting retrieval. |
+| `DOWNLOAD_JOB_TTL_SECONDS` | `600` | Completed/failed job retention; expiry sweeps run every minute. |
+| `DOWNLOAD_CONCURRENCY` | `8` | S3 files fetched in parallel per job. |
 
-All numeric settings must be positive. Run from the project root because static paths are relative. After activating the virtual environment:
+All numeric settings must be positive. Restart the app after changing them. Run from the project root because static paths are relative. After activating the virtual environment:
 
 ```bash
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
@@ -74,7 +83,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
 Use reload only for development: restarting loses jobs. Run **one worker** because job state is in memory. For shared operation, omit reload and follow the user guide's shared-access instructions. The app has no built-in authentication.
 
-Temporary storage uses the system temp directory (`TMPDIR` can override it). Allow roughly twice the byte limit per outstanding job, plus ZIP overhead. Server files are streamed; the browser still collects the final ZIP as a Blob before saving it.
+Temporary storage uses the system temp directory (`TMPDIR` can override it). Only one finished ZIP per job is kept; allow roughly twice the byte limit per outstanding job, plus ZIP overhead. Server files are streamed; the browser still collects the final ZIP as a Blob before saving it.
 
 ## 4. API
 
@@ -88,8 +97,8 @@ Open [Swagger UI](http://localhost:8000/docs) on a running local server for requ
 | GET | `/api/metadata/facilities?client_code=CODE` | Facility values and labels. |
 | POST | `/api/search` | Direct search. |
 | POST | `/api/metadata/search` | Metadata search. |
-| POST | `/api/download/start` | Start a direct download. |
-| POST | `/api/metadata/download/start` | Start a metadata download. |
+| POST | `/api/download/start` | Start a download from a saved search (either tab). |
+| POST | `/api/download/stop/{job_id}` | Stop a running download and send what is ready. |
 | GET | `/api/download/progress/{job_id}` | Job status, counts, and errors. |
 | GET | `/api/download/file/{job_id}` | Retrieve the completed ZIP. |
 
@@ -97,9 +106,11 @@ Direct requests contain `environment`, `client`, one of `account_numbers` / `enc
 
 Metadata API filters also accept account numbers, encounter IDs, document types, and multiple client/facility codes. The browser exposes single client/facility choices and dates. Empty API lists mean unrestricted; at least one real filter is required. The browser's explicit client/facility selection requirement is a UI rule.
 
-Search responses include `count`, `document_count`, and grouped `rows`. Metadata adds match counts, matched/skipped clients, queried webdb clients, `truncated`, and sometimes `latest_coding_date`.
+Search requests may include `replaces_search_id`. Search responses include `search_id` (null when nothing matched), `count`, `document_count`, grouped `rows`, `truncated`, and `limit`. Metadata adds match counts, matched/skipped clients, queried webdb clients, `metadata_truncated`, and sometimes `latest_coding_date`.
 
-Downloads add `result_ids` (search row IDs) and `folder_structure` (`single_folder` or `facility_wise`). An empty API `result_ids` list downloads all matching rows; the browser requires a selection. Download start re-runs the search, so results are not a saved snapshot. Poll the returned job ID until `done` or `error`, then fetch the ZIP. Successful full delivery removes the job; interrupted transfers remain retryable until expiry. Polling an errored job removes it.
+Download requests contain `search_id`, `result_ids` (search row IDs), nonempty `selected_files`, and `folder_structure` (`single_folder` or `facility_wise`). The environment is the one the search ran in. An empty API `result_ids` list downloads all saved rows; the browser requires a selection. Download does not query the database; it uses the saved search. Poll the returned job ID. On `part_ready`, fetch the ZIP and keep polling (`part` numbers it; the next one is built after delivery). On `done`, fetch the last ZIP; on `error`, stop. Successful full delivery of the last ZIP removes the job; interrupted transfers remain retryable until expiry. Polling an errored job removes it.
+
+**Stop:** `POST /api/download/stop/{job_id}` sets `stop_requested` on a running job. The files being fetched are finished, nothing more is fetched, and the current ZIP is closed as the last part (status `done`) with `NOT_DOWNLOADED.txt` at its root, listing each missing file's ZIP path, column, and S3 key. If the job is waiting for a part to be collected, that part is delivered first and a final ZIP with the list follows. If no file had been downloaded, the status becomes `stopped` with no ZIP, and the next progress poll removes the job.
 
 ## 5. File handling
 
@@ -108,8 +119,8 @@ Downloads add `result_ids` (search row IDs) and `folder_structure` (`single_fold
 - Original filenames use account, encounter, facility code, worktype, and document ID, ending in `.txt`. Bytes are unchanged. Unsafe name characters become underscores; missing fields use `unknown_<field>`.
 - Facility folders use the third segment of the stored original path, falling back to facility ID. See the user guide for ZIP layouts.
 - Deduplication uses encounter folder plus normalized S3 key. Original-only flat downloads preserve copies belonging to different encounter folders. Filename collisions get numeric suffixes.
-- Eight S3 fetches run in parallel (`DOWNLOAD_CONCURRENCY`), streaming in 1 MiB chunks. One thread writes the ZIP; only a batch of objects is staged at a time.
-- Fetch failures produce `FAILED_*.txt` notes and logs. Files skipped by the count cap have no failure notes. If no files succeed, the job fails and its archive is removed.
+- `DOWNLOAD_CONCURRENCY` S3 fetches (default 8) run in parallel, streaming in 1 MiB chunks. One thread writes the ZIP; only a batch of objects is staged at a time.
+- Fetch failures produce `FAILED_*.txt` notes and logs. If no files succeed, the job fails and its archive is removed.
 - Temporary files are cleaned after failure, expiry, or full delivery. Active transfers are protected from expiry; partial/range requests do not consume the archive.
 
 ## 6. UI and design

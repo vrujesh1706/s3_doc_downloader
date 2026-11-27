@@ -72,7 +72,8 @@ Type the start of a client code or a word in a facility label to narrow its drop
 | Custom dates come first | Fill both **From** and **To**. They include both days and replace the preset. Clear both to use the preset again. |
 | Dates mean coding dates | They refer to when an encounter was last coded. **Service date** in the results is a different date. Last 7/30 days includes today; last week means the previous Monday–Sunday. |
 | Metadata has a limited window | Searches cover the current calendar month and previous two months, even with **Any date**. |
-| Large searches may be incomplete | Default search cap: 5,000 database rows, which may include several documents per encounter. A metadata limit warning means a partial selection, not necessarily the newest matches. Narrow the filters or split direct ID lists into smaller batches. |
+| Large searches may be incomplete | A search returns at most 10,000 documents by default (`MAX_SEARCH_ROWS`), in total across clients, and the page warns when it is cut off. The last encounter shown may be missing some documents. Narrow the filters or split direct ID lists into smaller batches. |
+| "Your search expired. Please search again." | Results can be downloaded for 10 minutes after a search (`SEARCH_CACHE_TTL_SECONDS`). Only the 10 most recent searches from all users are kept (`MAX_STORED_SEARCHES`), so a busy period can remove yours sooner. A restart also clears them. Search again. |
 
 ## 5. Download
 
@@ -89,7 +90,9 @@ Type the start of a client code or a word in a facility label to narrow its drop
 
 Original documents are named `account_encounter_facility_worktype_documentID.txt`; their contents are unchanged. Other outputs keep their S3 filenames. Duplicate paths within an encounter folder are included once; name clashes get numbered suffixes.
 
-Run **Search** again after changing filters or file outputs before downloading. Default download limits are 2,500 files and 1 GiB of source data per ZIP. Extra files are skipped; exceeding the size limit fails the job. Use smaller selections when needed.
+Download uses the results of your last search, without querying the database again, so run **Search** again after changing filters. Download within 10 minutes of searching. Each ZIP holds up to 1 GiB of documents, measured before compression; there is no file-count limit. Larger downloads arrive as several ZIPs (`s3_document_downloads_part1.zip`, `_part2.zip`, …); allow multiple downloads if your browser asks, and keep the page open until the status says **Done**. A single file larger than the size limit is skipped.
+
+**Stop** appears while a download runs. It finishes the files in progress, then saves what is ready as the last ZIP, with `NOT_DOWNLOADED.txt` listing what was left out, and frees the download slot. Parts already saved stay on your computer. There is no resume: downloading again starts from the beginning. Closing the page is not the same as Stop; the slot stays busy until the job times out.
 
 ## 6. Common problems
 
@@ -100,8 +103,8 @@ Run **Search** again after changing filters or file outputs before downloading. 
 | Metadata unavailable | Use **Direct client lookup** with known IDs. Click the metadata tab again to retry later. |
 | No results | Check environment, client, IDs, and dates. If shown, use the latest available coding date to adjust your range. |
 | Client skipped | That client has no matching database in the selected environment. Check with the project owner. |
-| Files skipped or unavailable | Download fewer files if you reached the cap. For S3 failures, check `FAILED_*.txt` notes in a partial ZIP. If every file fails, the app shows an error instead of a ZIP. |
-| Download capacity full | Wait for other downloads to finish. Default capacity is two outstanding jobs; unclaimed completed ZIPs expire after one hour. |
+| Files skipped or unavailable | Check the `FAILED_*.txt` notes in the ZIPs. If every file fails, the app shows an error instead of a ZIP. |
+| Download capacity full | Wait for other downloads to finish. Default capacity is five outstanding jobs (`MAX_DOWNLOAD_JOBS`); unclaimed ZIPs expire after 10 minutes (`DOWNLOAD_JOB_TTL_SECONDS`). |
 | Unknown or expired job | Start the download again. Server restarts also clear pending jobs. |
 | Port 8000 already in use | Run with `--port 8001` and open `http://localhost:8001`. |
 
